@@ -438,14 +438,17 @@ GraphicsPipeline::GraphicsPipeline(
                                      instance.GetPipelineBinaryGlobalKey(), binary_directory);
     for (int retry = 0; pipeline_result != vk::Result::eSuccess && retry < 10; ++retry) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        auto result = CreateCachedGraphicsPipeline(device, pipeline_cache, pipeline_info, key,
-                                                   instance.GetPipelineBinaryGlobalKey(),
-                                                   binary_directory);
-        pipeline_result = result.result;
-        pipe = std::move(result.value);
+        auto retry_res =
+            device.createGraphicsPipelineUnique(retry < 5 ? pipeline_cache : vk::PipelineCache{},
+                                                pipeline_info);
+        pipeline_result = retry_res.result;
+        pipe = std::move(retry_res.value);
     }
-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
-               vk::to_string(pipeline_result));
+    if (pipeline_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Failed to create graphics pipeline {}: {} (skipping draw)",
+                  debug_str, vk::to_string(pipeline_result));
+        return;
+    }
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
     RecordWaveSizes();
@@ -461,16 +464,19 @@ GraphicsPipeline::GraphicsPipeline(
                                          instance.GetPipelineBinaryGlobalKey(), binary_directory);
         for (int retry = 0; square_result != vk::Result::eSuccess && retry < 10; ++retry) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            auto result = CreateCachedGraphicsPipeline(
-                device, pipeline_cache, square_info, key,
-                instance.GetPipelineBinaryGlobalKey(), binary_directory);
-            square_result = result.result;
-            square = std::move(result.value);
+            auto retry_res =
+                device.createGraphicsPipelineUnique(retry < 5 ? pipeline_cache : vk::PipelineCache{},
+                                                    square_info);
+            square_result = retry_res.result;
+            square = std::move(retry_res.value);
         }
-        ASSERT_MSG(square_result == vk::Result::eSuccess,
-                   "Failed to create the squaring pipeline: {}", vk::to_string(square_result));
-        square_pipeline = std::move(square);
-        SetObjectName(device, *square_pipeline, "Graphics Pipeline {} squaring pass", debug_str);
+        if (square_result == vk::Result::eSuccess) {
+            square_pipeline = std::move(square);
+            SetObjectName(device, *square_pipeline, "Graphics Pipeline {} squaring pass", debug_str);
+        } else {
+            LOG_ERROR(Render_Vulkan, "Failed to create the squaring pipeline {}: {}", debug_str,
+                      vk::to_string(square_result));
+        }
     }
     g_spartanport_pipeline_total_ns += NsSince(started);
     ++g_spartanport_pipelines_built;
