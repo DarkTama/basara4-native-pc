@@ -74,6 +74,10 @@ FATAL_PATTERNS = [
     r"(ERROR_COMMITMENT_LIMIT.*)",
     r"(no rewrite table matches the image.*)",
     r"(missing MOVBE, BMI1, LZCNT.*)",
+    r"(Failed allocating (?:image|buffer|texture) with error .*)",
+    r"(Required Vulkan (?:extension|feature) unavailable: .*)",
+    r"(Vulkan \d+\.\d+ is required.*)",
+    r"(Failed to create (?:Vulkan logical )?device.*)",
 ]
 
 

@@ -117,7 +117,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     VmaAllocationInfo alloc_info{};
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && (alloc_ci.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) {
+    if (result != VK_SUCCESS) {
         VmaAllocationCreateInfo fallback_ci = alloc_ci;
         fallback_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
         result = vmaCreateImage(allocator, &image_ci_unsafe, &fallback_ci, &unsafe_image,

@@ -437,7 +437,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
     VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                      &unsafe_image, &frame->allocation, nullptr);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && (alloc_info.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) {
+    if (result != VK_SUCCESS) {
         VmaAllocationCreateInfo fallback_ci = alloc_info;
         fallback_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
         result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &fallback_ci,
