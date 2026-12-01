@@ -143,16 +143,30 @@ void spartanport_write_minidump(void *exception_pointers) {
     if (InterlockedExchange(&once,1)) return;
     HMODULE dbghelp=LoadLibraryA("dbghelp.dll");
     minidump_write_fn write=dbghelp ? (minidump_write_fn)(void *)GetProcAddress(dbghelp,"MiniDumpWriteDump") : NULL;
-    if (!write) return;
+    if (!write) {
+        fprintf(stderr,"Crash dump failed: %s (%lu)\n",
+                dbghelp ? "MiniDumpWriteDump unavailable" : "cannot load dbghelp.dll",
+                GetLastError());
+        if (dbghelp) FreeLibrary(dbghelp);
+        return;
+    }
     const char *user=getenv("SPARTAN_GPU_USER_DIR");
     char dir[MAX_PATH],path[MAX_PATH];
     snprintf(dir,sizeof(dir),"%s\\crash",user && *user ? user : "user");
-    CreateDirectoryA(dir,NULL);
+    if (!CreateDirectoryA(dir,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) {
+        fprintf(stderr,"Crash dump failed: cannot create %s (%lu)\n",dir,GetLastError());
+        FreeLibrary(dbghelp);
+        return;
+    }
     SYSTEMTIME now;
     GetLocalTime(&now);
     snprintf(path,sizeof(path),"%s\\core-%04d%02d%02d-%02d%02d%02d.dmp",dir,now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond);
     HANDLE file=CreateFileA(path,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
-    if (file==INVALID_HANDLE_VALUE) return;
+    if (file==INVALID_HANDLE_VALUE) {
+        fprintf(stderr,"Crash dump failed: cannot create %s (%lu)\n",path,GetLastError());
+        FreeLibrary(dbghelp);
+        return;
+    }
     minidump_exception ex={GetCurrentThreadId(),(EXCEPTION_POINTERS *)exception_pointers,FALSE};
     /* MiniDumpWithThreadInfo (0x1000) | MiniDumpWithIndirectlyReferencedMemory (0x40) */
     BOOL ok=write(GetCurrentProcess(),GetCurrentProcessId(),file,0x1000|0x40,exception_pointers ? &ex : NULL,NULL,NULL);
@@ -162,6 +176,7 @@ void spartanport_write_minidump(void *exception_pointers) {
     if (ok) fprintf(stderr,"Crash dump written: %s\n",path);
     else fprintf(stderr,"Crash dump failed (0x%08lx): %s\n",(unsigned long)err,path);
     fflush(stderr);
+    FreeLibrary(dbghelp);
 }
 static int fatal_reported;
 static LONG fatal_exception(EXCEPTION_POINTERS *info) {
@@ -687,6 +702,89 @@ static int install_jump(uint64_t at, unsigned length, unsigned char *stub) {
     return 1;
 }
 
+/* Basara 4 PC: bounds guard for the game's text tag parser (crash at guest 0xc32cc6 on a malformed or
+ * unterminated tag). Stops at the end of the input, at a NUL, or before the parser's 256-byte local
+ * buffer overflows, and leaves the parse through its own epilogue. Ported from upstream a76b1b9. */
+static size_t parser_guard_emit_jcc(unsigned char *stub, size_t *used, unsigned char condition) {
+    stub[(*used)++] = 0x0f;
+    stub[(*used)++] = condition;
+    size_t displacement = *used;
+    memset(stub + *used, 0, 4);
+    *used += 4;
+    return displacement;
+}
+
+static size_t parser_guard_emit_jmp(unsigned char *stub, size_t *used) {
+    stub[(*used)++] = 0xe9;
+    size_t displacement = *used;
+    memset(stub + *used, 0, 4);
+    *used += 4;
+    return displacement;
+}
+
+static void parser_guard_patch_rel32(unsigned char *stub, size_t displacement, uintptr_t target) {
+    uintptr_t next = (uintptr_t)(stub + displacement + 4);
+    int64_t delta = (int64_t)target - (int64_t)next;
+    if (delta < INT32_MIN || delta > INT32_MAX) fail("text parser guard branch out of range");
+    int32_t relative = (int32_t)delta;
+    memcpy(stub + displacement, &relative, sizeof(relative));
+}
+
+static void install_text_parser_guard(Segment *segments, uint64_t count, uint64_t size) {
+    const uint64_t entry = 0xc328e0, hook = 0xc32cc0, resume = 0xc32cc6, epilogue = 0xc32f3e;
+    static const unsigned char entry_signature[] = {
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+        0x53,0x48,0x81,0xe4,0xe0,0xff,0xff,0xff,0x48,0x81,0xec,0x40
+    };
+    static const unsigned char loop_signature[] = {0x41,0x8a,0x1b,0x48,0xff,0xc2};
+    static const unsigned char epilogue_signature[] = {
+        0x48,0x8b,0x05,0xbb,0x93,0x7c,0x00,0x48,0x8b,0x00,0x48,0x3b,
+        0x84,0x24,0x20,0x01,0x00,0x00,0x75,0x0f,0x48,0x8d,0x65,0xd8
+    };
+    if (size < epilogue + sizeof(epilogue_signature)) return;
+    if (!mapped(segments, count, entry, sizeof(entry_signature)) ||
+        !mapped(segments, count, hook, sizeof(loop_signature)) ||
+        !mapped(segments, count, epilogue, sizeof(epilogue_signature))) {
+        puts("Text parser guard: skipped (parser code not mapped)");
+        return;
+    }
+    if (memcmp(image + entry, entry_signature, sizeof(entry_signature)) ||
+        memcmp(image + hook, loop_signature, sizeof(loop_signature)) ||
+        memcmp(image + epilogue, epilogue_signature, sizeof(epilogue_signature))) {
+        puts("Text parser guard: skipped (parser signature mismatch)");
+        return;
+    }
+
+    unsigned char *stub = allocate(page_size);
+    size_t used = 0;
+    memcpy(stub + used, "\x4b\x8d\x34\x2e\x4c\x3b\xde", 7);
+    used += 7;
+    size_t input_end = parser_guard_emit_jcc(stub, &used, 0x83);
+    memcpy(stub + used, "\x41\x80\x3b\x00", 4);
+    used += 4;
+    size_t input_nul = parser_guard_emit_jcc(stub, &used, 0x84);
+    memcpy(stub + used, "\x49\x8d\x34\x10\x48\x81\xfe\x00\x01\x00\x00", 11);
+    used += 11;
+    size_t output_end = parser_guard_emit_jcc(stub, &used, 0x83);
+    memcpy(stub + used, "\x41\x8a\x1b\x48\xff\xc2", 6);
+    used += 6;
+    size_t continue_parse = parser_guard_emit_jmp(stub, &used);
+    uintptr_t invalid_tag = (uintptr_t)(stub + used);
+    size_t abort_parse = parser_guard_emit_jmp(stub, &used);
+
+    parser_guard_patch_rel32(stub, input_end, invalid_tag);
+    parser_guard_patch_rel32(stub, input_nul, invalid_tag);
+    parser_guard_patch_rel32(stub, output_end, invalid_tag);
+    parser_guard_patch_rel32(stub, continue_parse, (uintptr_t)(image + resume));
+    parser_guard_patch_rel32(stub, abort_parse, (uintptr_t)(image + epilogue));
+    protect(stub, page_size, 5);
+    if (!install_jump(hook, sizeof(loop_signature), stub)) {
+        puts("Text parser guard: skipped (trampoline outside relative-jump range)");
+        return;
+    }
+    puts("Text parser guard: ready (input bounds and 256-byte local-buffer limit)");
+}
+
 /* Damage dealt/taken and green/blue/gold orb multipliers (src/damage_hook.h, src/orb_hook.h):
  * the stubs read the menu's floats directly, so changes apply on the next hit or pickup. */
 static void install_stat_multipliers(Segment *segments, uint64_t count, uint64_t size) {
@@ -1200,6 +1298,7 @@ int main(int argc, char **argv) {
         _exit(missing ? 1 : 0); /* no destructors: GPU threads are running */
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    install_text_parser_guard(segments, ns, size);
     /* The hooks below find their sites by signature in one game's code (cheats, multipliers, enemy
      * health, QTE prompts, pause menu). --no-game-hooks leaves them out for any other game. */
     if (!game_hooks) puts("Game hooks: off");
