@@ -49,6 +49,30 @@ def check_dependencies(modules=REQUIRED_PACKAGES):
         )
 
 
+# Loaded from the system (the GPU driver installs it), never shipped.
+SYSTEM_DLLS = {"vulkan-1.dll"}
+
+
+def clang64_dlls(clang, programs):
+    """The CLANG64 DLLs the programs load, directly or through each other (llvm-objdump imports).
+    Follows the installed MSYS2 packages, so a DLL renamed by an update is picked up."""
+    found = {}
+    todo = list(programs)
+    while todo:
+        out = subprocess.run([str(clang / "llvm-objdump.exe"), "-p", str(todo.pop())],
+                             capture_output=True, text=True, check=True).stdout
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith("DLL Name:"):
+                continue
+            dll = line.split(":", 1)[1].strip()
+            if dll.lower() in found or dll.lower() in SYSTEM_DLLS or not (clang / dll).is_file():
+                continue
+            found[dll.lower()] = dll
+            todo.append(clang / dll)
+    return sorted(found.values(), key=str.lower)
+
+
 def check_launcher_not_running(target):
     exe = target / f"{NAME}.exe"
     if exe.is_file():
@@ -123,10 +147,10 @@ def main():
     bin_dir.mkdir(exist_ok=True)
     shutil.copy2(core, bin_dir / "basara4-core.exe")
     shutil.copy2(mapper, bin_dir / "basara4-pad-mapper.exe")
+    for dll in clang64_dlls(clang, [core, mapper]):
+        shutil.copy2(clang / dll, bin_dir / dll)
     for exe in ("basara4-core.exe", "basara4-pad-mapper.exe"):
         run(clang / "llvm-strip.exe", "-s", bin_dir / exe)
-    for dll in (HERE / "dlls.txt").read_text().split():
-        shutil.copy2(clang / dll, bin_dir / dll)
 
     # image preparation scripts and the launcher source
     scripts = target / "scripts"
